@@ -24,8 +24,8 @@ escalável e fácil de evoluir. Nesta fase a aplicação da Fase 1 evoluiu em qu
   listagem priorizada pela fila de trabalho.
 - **Infraestrutura escalável**: aplicação em container, orquestrada no Kubernetes com HPA escalando os
   pods da API conforme o consumo de CPU.
-- **Automação**: cluster e banco provisionados com Terraform, e pipeline de CI/CD que testa, gera a
-  imagem e publica a nova versão no cluster via GitOps (Argo CD).
+- **Automação**: CI testa a API e publica a imagem; o repositório separado de infraestrutura recebe o
+  evento e faz o deploy AWS com Terraform/Kubernetes.
 
 | Requisito | Onde está |
 |---|---|
@@ -33,9 +33,8 @@ escalável e fácil de evoluir. Nesta fase a aplicação da Fase 1 evoluiu em qu
 | Testes automatizados | [Testes](#testes) |
 | APIs da fase | [Endpoints](#endpoints) |
 | Dockerfile e docker-compose | [Rodando em Docker](#rodando-em-docker) |
-| Manifestos Kubernetes | `k8s/` |
-| Terraform | `infra/` e [Deploy local](#deploy-local-com-terraform-kind-e-argo-cd) |
-| CI/CD | `.github/workflows/` e [Arquitetura](#arquitetura) |
+| Manifestos Kubernetes e Terraform | [`POSTECH-INFRA-API`](https://github.com/Bondezan/POSTECH-INFRA-API) |
+| CI/CD da API | `.github/workflows/` e [Arquitetura](#arquitetura) |
 
 ## Arquitetura
 
@@ -81,9 +80,10 @@ flowchart TB
     end
 ```
 
-O Terraform do `POSTECH` cria o cluster Kind. O repositório `POSTECH-DB` cria o namespace, o Secret, o
+O repositório `POSTECH-INFRA-API` mantém o Terraform e os manifestos Kubernetes. Ele cria o cluster Kind.
+O repositório `POSTECH-DB` cria o namespace, o Secret, o
 PostgreSQL e o metrics-server. O Argo CD aplica os manifestos da API (Deployment, Service, ConfigMap e HPA)
-a partir de `k8s/overlays/local-iac`. Na AWS, `infra/terraform/environments/aws-k8s` cria a VPC e o EKS;
+a partir de `k8s/overlays/local-iac` no repositório de infraestrutura. Na AWS, o Terraform desse repositório cria a VPC e o EKS;
 o Terraform e a pipeline do `POSTECH-DB` provisionam o RDS privado, seu acesso de rede e os backups.
 
 ### Fluxo de deploy
@@ -91,23 +91,21 @@ o Terraform e a pipeline do `POSTECH-DB` provisionam o RDS privado, seu acesso d
 ```mermaid
 flowchart LR
     push[Push na main] --> testes[Testes + Sonar]
-    push --> checks[Django checks, pip-audit, terraform validate]
-    testes --> build[Build da imagem]
+    push --> checks[Django checks + pip-audit]
+    testes --> build[Build e publicação da imagem]
     checks --> build
-    build --> kind[Cluster Kind + banco via Terraform, deploy da API e testes]
-    kind --> ghcr[Publica no GHCR]
-    ghcr --> gitops[Commit da nova tag em k8s/overlays]
-    gitops --> argo[Argo CD detecta a mudança]
-    argo --> cluster[Rolling da API no cluster]
+    build --> dispatch[Evento para POSTECH-INFRA-API]
+    dispatch --> deploy[Deploy AWS e health check]
+    deploy --> gitops[Atualização da tag GitOps]
+    gitops -. opcional .-> argo[Argo CD]
 ```
 
-A pipeline (`.github/workflows/ci-multistage.yml`) tem duas etapas de deploy:
-
-- **Deploy to Kind Cluster**: dentro do runner do GitHub, o script `infra/scripts/deploy-kind-ci.sh` cria o
-  cluster e o banco com os mesmos Terraform do ambiente local, aplica os manifestos (`k8s/overlays/ci`) com a
-  imagem recém-gerada e testa a API. Se falhar, nada é publicado.
-- **Publish Image and Update GitOps**: publica a imagem e grava a nova tag no repositório. O Argo CD, rodando
-  dentro do cluster, acompanha a `main` e aplica a versão nova.
+A pipeline da API (`.github/workflows/ci-multistage.yml`) executa testes, SonarCloud, checks Django e
+auditoria de dependências. Após sucesso em um push para `main`, publica a imagem no GHCR e dispara o
+workflow `Terraform AWS (EKS and API)` em `POSTECH-INFRA-API`. A infraestrutura atualiza a tag GitOps,
+aplica o overlay AWS e valida a saúde da API. Configure o secret `INFRA_REPO_TOKEN` neste repositório
+com acesso `Contents: read and write` ao repositório de infraestrutura; os secrets AWS ficam somente
+em `POSTECH-INFRA-API`.
 
 ## Índice
 
@@ -607,15 +605,16 @@ resultado no SonarCloud.
 
 ## Deploy local com Terraform, Kind e Argo CD
 
-O Terraform cria um cluster Kind novo (`postech-iac`) e, em um segundo estado no repositório
+O Terraform do repositório `POSTECH-INFRA-API` cria um cluster Kind novo (`postech-iac`) e, em um segundo estado no repositório
 `POSTECH-DB`, o namespace, Secret,
 PostgreSQL StatefulSet, PVC, Service e metrics-server. O Argo CD sincroniza apenas a API a partir de
-`k8s/overlays/local-iac`; assim, Terraform é o único responsável pelo banco. O cluster `postech`
+`k8s/overlays/local-iac` no repositório de infraestrutura; assim, Terraform é o único responsável pelo banco. O cluster `postech`
 criado manualmente anteriormente continua usando `k8s/overlays/kind` e não é alterado por esse fluxo.
 
 Pré-requisitos: Docker Desktop com Linux containers, Terraform CLI, `kubectl` e os repositórios
-`POSTECH` e `POSTECH-DB` clonados em pastas irmãs. Depois de enviar as alterações para `main`, aguarde **Publish Image and Update
-GitOps** e torne `ghcr.io/gordgabriel/postech` público para o cluster poder baixar a imagem.
+`POSTECH-INFRA-API` e `POSTECH-DB` clonados em pastas irmãs. Execute os comandos abaixo na raiz do
+repositório `POSTECH-INFRA-API`. Torne `ghcr.io/gordgabriel/postech` público para o cluster poder baixar
+a imagem.
 
 No PowerShell, na raiz do repositório:
 
@@ -636,14 +635,15 @@ kubectl wait --for=condition=ready pod -l app=postech-db -n postech --timeout=18
 kubectl get pods,pvc -n postech
 ```
 
-O Terraform gera `SECRET_KEY`, a senha PostgreSQL e o `WEBHOOK_TOKEN` e cria `postech-secrets`. Os valores
+O Terraform de `POSTECH-DB` gera `SECRET_KEY`, a senha PostgreSQL e o `WEBHOOK_TOKEN` e cria `postech-secrets`. Os valores
 sensíveis ficam no state local: nunca versione `terraform.tfstate`, o kubeconfig ou arquivos `*.tfvars`.
 Para chamar o webhook de orçamento, pegue o token com
 `terraform "-chdir=$postgresDir" output -raw webhook_token` e envie no header `X-Webhook-Token`.
 `--kubelet-insecure-tls` é habilitado no metrics-server somente porque Kind usa certificados locais;
 não use esse ajuste em produção.
 
-Instale o Argo CD e registre a aplicação no cluster criado pelo Terraform:
+Instale o Argo CD e registre a aplicação no cluster criado pelo Terraform. O manifesto fica em
+`POSTECH-INFRA-API/k8s/argocd/application-local-iac.yaml`:
 
 ```powershell
 kubectl create namespace argocd
@@ -669,7 +669,11 @@ Remove-Item Env:KUBECONFIG
 
 ## Infraestrutura AWS com Terraform
 
-O ambiente não produtivo de EKS e RDS, seus pré-requisitos, custos e comandos de operação estão em [`infra/README.md`](infra/README.md). O CI valida os arquivos Terraform, mas não cria recursos AWS.
+O ambiente não produtivo de EKS e RDS, os secrets AWS exigidos, os custos e os comandos de operação
+estão no [README do POSTECH-INFRA-API](https://github.com/Bondezan/POSTECH-INFRA-API) e em
+[`infra/README.md`](https://github.com/Bondezan/POSTECH-INFRA-API/blob/main/infra/README.md). A validação
+Terraform acontece no repositório de infraestrutura; o deploy AWS automático é iniciado após a publicação
+de uma imagem pela CI da API.
 
 ## Estrutura
 

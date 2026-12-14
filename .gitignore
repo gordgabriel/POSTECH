@@ -11,3 +11,12 @@ db.sqlite3
 venv/
 htmlcov/
 .idea/
+
+# Ignore local Terraform artifacts from the infrastructure repository split.
+**/.terraform/
+*.tfstate
+*.tfstate.*
+**/kubeconfig
+*.tfvars
+*.tfvars.json
+*tfplan*

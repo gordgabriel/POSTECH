@@ -3,8 +3,6 @@ name: CI/CD Pipeline
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - "k8s/**"
   workflow_dispatch:
 
 permissions:
@@ -96,196 +94,48 @@ jobs:
             --ignore-vuln CVE-2026-114137 \
             --ignore-vuln CVE-2026-114138
 
-  terraform_validate:
-    name: Terraform Modules Validation
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Terraform
-        uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: 1.13.4
-
-      - name: Validate Terraform modules without AWS
-        shell: bash
-        run: |
-          set -euo pipefail
-          for module in infra/terraform/modules/*/; do
-            echo "Validating $module"
-            terraform -chdir="$module" init -backend=false -input=false
-            terraform -chdir="$module" validate
-          done
-
-          for environment in infra/terraform/environments/*/; do
-            echo "Validating $environment"
-            terraform -chdir="$environment" init -backend=false -input=false
-            terraform -chdir="$environment" validate
-          done
-
-          {
-            echo "Terraform validation passed."
-            echo "No AWS credentials, plan, or apply were used."
-          } > "$RUNNER_TEMP/terraform-simulation.txt"
-
-      - name: Upload Terraform simulation report
-        uses: actions/upload-artifact@v4
-        with:
-          name: terraform-modules-simulation
-          path: ${{ runner.temp }}/terraform-simulation.txt
-          retention-days: 7
-
   build:
-    name: Build Docker Image
+    name: Publish API image and trigger infrastructure deploy
     runs-on: ubuntu-latest
-    needs: [test, sonar, lint, security, terraform_validate]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Build image
-        run: docker build --tag postech-api:${{ github.sha }} .
-
-      - name: Save image artifact
-        run: docker save postech-api:${{ github.sha }} --output postech-api.tar
-
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-artifacts
-          path: postech-api.tar
-          retention-days: 7
-
-  deploy_kind:
-    name: Deploy to Kind Cluster (Terraform)
-    runs-on: ubuntu-latest
-    needs: build
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Check out database infrastructure
-        uses: actions/checkout@v4
-        with:
-          repository: Bondezan/POSTECH-DB
-          ref: main
-          path: postech-db
-          token: ${{ github.token }}
-
-      - name: Set up Terraform
-        uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: 1.13.4
-          terraform_wrapper: false
-
-      - name: Download built image
-        uses: actions/download-artifact@v4
-        with:
-          name: build-artifacts
-
-      - name: Load image
-        run: docker load --input postech-api.tar
-
-      # Cluster e banco pelo Terraform, manifestos pelo kubectl e testes de fumaça na API.
-      - name: Provision cluster and database, apply manifests and test
-        env:
-          POSTECH_DB_TERRAFORM_DIR: postech-db/infra/terraform/environments/local-postgres
-        run: bash infra/scripts/deploy-kind-ci.sh "postech-api:${{ github.sha }}"
-
-      - name: Cluster diagnostics
-        if: failure()
-        run: |
-          export KUBECONFIG="$PWD/infra/terraform/environments/local-kind/kubeconfig"
-          kubectl get all -n postech || true
-          kubectl describe pods -n postech || true
-          kubectl logs deployment/postech-api -n postech --tail=100 || true
-
-  deploy:
-    name: Publish Image and Update GitOps
-    runs-on: ubuntu-latest
-    needs: [build, deploy_kind]
-    if: github.ref == 'refs/heads/main'
+    needs: [test, sonar, lint, security]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
-      contents: write
+      contents: read
       packages: write
-    env:
-      IMAGE_TAG: ${{ github.sha }}
-      IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/postech
-      TARGET_BRANCH: main
     steps:
-      - name: Check out latest main
+      - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          ref: main
-
-      - name: Check whether this run is current
-        id: current
-        run: |
-          if [ "$(git rev-parse HEAD)" = "$IMAGE_TAG" ]; then
-            echo "is_current=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "is_current=false" >> "$GITHUB_OUTPUT"
-            echo "A newer commit is already on main; deployment will be skipped."
-          fi
-
-      - name: Download built image
-        if: steps.current.outputs.is_current == 'true'
-        uses: actions/download-artifact@v4
-        with:
-          name: build-artifacts
-
-      - name: Load and validate image artifact
-        if: steps.current.outputs.is_current == 'true'
-        run: |
-          test -s postech-api.tar
-          docker load --input postech-api.tar
-          docker image inspect "postech-api:$IMAGE_TAG" > /dev/null
 
       - name: Log in to GitHub Container Registry
-        if: steps.current.outputs.is_current == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish image
-        if: steps.current.outputs.is_current == 'true'
+      - name: Build and publish image
+        env:
+          IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/postech
+          IMAGE_TAG: ${{ github.sha }}
         run: |
-          docker tag "postech-api:$IMAGE_TAG" "$IMAGE_NAME:$IMAGE_TAG"
+          docker build --tag "$IMAGE_NAME:$IMAGE_TAG" .
           docker push "$IMAGE_NAME:$IMAGE_TAG"
 
-      - name: Update GitOps image tag
-        if: steps.current.outputs.is_current == 'true'
-        run: |
-          for overlay in k8s/overlays/kind k8s/overlays/local-iac k8s/overlays/aws; do
-            sed -i "s/^    newTag: .*/    newTag: $IMAGE_TAG/" "$overlay/kustomization.yaml"
-          done
-          if git diff --quiet -- k8s/overlays/kind/kustomization.yaml k8s/overlays/local-iac/kustomization.yaml k8s/overlays/aws/kustomization.yaml; then
-            echo "GitOps image tag is already up to date."
-            exit 0
-          fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add k8s/overlays/kind/kustomization.yaml k8s/overlays/local-iac/kustomization.yaml k8s/overlays/aws/kustomization.yaml
-          git commit -m "chore(gitops): deploy $IMAGE_TAG"
-          git push origin "HEAD:$TARGET_BRANCH"
-
-      - name: Deployment summary
-        if: always()
+      - name: Trigger deployment in POSTECH-INFRA-API
         env:
-          IS_CURRENT: ${{ steps.current.outputs.is_current }}
+          INFRA_REPO_TOKEN: ${{ secrets.INFRA_REPO_TOKEN }}
+          IMAGE_TAG: ${{ github.sha }}
         run: |
-          {
-            echo "## CI/CD Deployment"
-            echo ""
-            if [ "$IS_CURRENT" = "true" ]; then
-              echo "- Image: $IMAGE_NAME:$IMAGE_TAG"
-              echo "- GitOps path: k8s/overlays/kind"
-              echo "- Cluster rollout: managed by Argo CD"
-            else
-              echo "- Deployment skipped because a newer commit is on main."
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          if [ -z "$INFRA_REPO_TOKEN" ]; then
+            echo "::error::Configure the INFRA_REPO_TOKEN secret with contents:write access to Bondezan/POSTECH-INFRA-API."
+            exit 1
+          fi
+          payload="$(jq -n --arg tag "$IMAGE_TAG" '{event_type:"api-image-published",client_payload:{image_tag:$tag}}')"
+          curl --fail --silent --show-error \
+            --request POST \
+            --url https://api.github.com/repos/Bondezan/POSTECH-INFRA-API/dispatches \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer $INFRA_REPO_TOKEN" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            --data "$payload"
