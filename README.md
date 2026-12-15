@@ -344,6 +344,12 @@ Toda a API exige JWT. Ficam abertas apenas as rotas que não teriam como exigi-l
 e `/api/token/refresh/`, o cadastro em `POST /api/users/`, o `GET /api/health/` e a documentação
 (`/api/docs/`, `/api/redoc/` e `/api/schema/`).
 
+Em produção AWS, a emissão e renovação de tokens são atendidas pela Function URL do repositório
+[`POSTECH-AUTHORIZATION`](https://github.com/Bondezan/POSTECH-AUTHORIZATION); os demais endpoints,
+incluindo `/api/profile/`, continuam na URL desta API. Configure no Postman `auth_base_url` com a
+Function URL e mantenha `base_url` apontando para a API. Localmente, os dois valores podem continuar
+como `http://127.0.0.1:8000`.
+
 ```bash
 curl -X POST http://localhost:8000/api/token/ \
   -H "Content-Type: application/json" \
@@ -494,8 +500,8 @@ O envio é acessório: falha vira log e não desfaz a operação de negócio nem
 
 | Método | Rota | O que faz |
 |---|---|---|
-| `POST` | `/api/token/` | Autentica e devolve access + refresh |
-| `POST` | `/api/token/refresh/` | Renova o access |
+| `POST` | `/api/token/` | Autentica e devolve access + refresh (Function URL de autorização na AWS) |
+| `POST` | `/api/token/refresh/` | Renova o access (Function URL de autorização na AWS) |
 | `GET` | `/api/health/` | Liveness, sem autenticação |
 | `GET` | `/api/profile/` | Dados do usuário logado |
 | `GET` `POST` | `/api/users/` | Cadastro de usuário; listagem só para staff |
