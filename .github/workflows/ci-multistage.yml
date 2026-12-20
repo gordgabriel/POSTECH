@@ -131,7 +131,7 @@ jobs:
         with:
           repository: Bondezan/POSTECH-INFRA-API
           ref: main
-          token: ${{ secrets.INFRA_REPO_TOKEN }}
+          token: ${{ secrets.INFRA_REPO_TOKEN || github.token }}
           path: infra-api
 
       - name: Configure AWS credentials
