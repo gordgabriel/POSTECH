@@ -129,7 +129,7 @@ Com Docker, um comando sobe o ambiente inteiro — banco, migrations, dados de e
 docker compose up --build
 ```
 
-Sem Docker, com **Python 3.11 ou 3.12** (o Django 4.2 não suporta 3.13 ou mais recente):
+Sem Docker, com **Python 3.11 ou 3.12** (as versões usadas no CI e na imagem Docker):
 
 ```bash
 python -m venv .venv && source .venv/bin/activate    # Windows: .venv\Scripts\activate
@@ -140,11 +140,9 @@ python manage.py seed_demo
 python manage.py runserver
 ```
 
-A versão do Python importa aqui: em 3.13 ou mais recente o `pip install` falha ao compilar o
-driver do Postgres, porque as versões fixadas em `requirements.txt` são anteriores a elas. Se a sua
-padrão for mais nova, aponte a versão certa na criação da venv (`py -3.11 -m venv .venv` no Windows,
-`python3.11 -m venv .venv` no Linux e no macOS) — ou use o Docker, que já traz o Python 3.11 na
-imagem e não depende do que está instalado na máquina.
+Para manter o ambiente alinhado ao CI, use Python 3.11 ou 3.12. Se sua versão padrão for outra,
+selecione uma dessas versões ao criar a venv (`py -3.11 -m venv .venv` no Windows,
+`python3.11 -m venv .venv` no Linux/macOS) ou use o Docker, que já traz o Python 3.11.
 
 Nos dois casos não é preciso criar arquivo de configuração nem informar credencial nenhuma. Quando
 terminar:
@@ -173,7 +171,7 @@ notificações são registradas em log e nenhuma operação de negócio é inter
 | | |
 |---|---|
 | Linguagem | Python 3.11 ou 3.12 |
-| Framework | Django 4.2 + Django REST Framework 3.15 |
+| Framework | Django 5.2 + Django REST Framework 3.18 |
 | Autenticação | SimpleJWT |
 | Documentação | drf-spectacular (Swagger / Redoc) |
 | Banco | PostgreSQL — em contêiner no Docker, ou no Neon (SQLite ao rodar sem Docker) |
