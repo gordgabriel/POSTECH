@@ -24,8 +24,8 @@ escalável e fácil de evoluir. Nesta fase a aplicação da Fase 1 evoluiu em qu
   listagem priorizada pela fila de trabalho.
 - **Infraestrutura escalável**: aplicação em container, orquestrada no Kubernetes com HPA escalando os
   pods da API conforme o consumo de CPU.
-- **Automação**: CI testa a API e publica a imagem; o repositório separado de infraestrutura recebe o
-  evento e faz o deploy AWS com Terraform/Kubernetes.
+- **Automação**: CI testa a API a cada push. Publicação e deploy AWS são iniciados manualmente por
+  workflow_dispatch, usando os manifestos do repositório separado de infraestrutura.
 
 | Requisito | Onde está |
 |---|---|
@@ -92,20 +92,20 @@ o Terraform e a pipeline do `POSTECH-DB` provisionam o RDS privado, seu acesso d
 flowchart LR
     push[Push na main] --> testes[Testes + Sonar]
     push --> checks[Django checks + pip-audit]
-    testes --> build[Build e publicação da imagem]
-    checks --> build
-    build --> dispatch[Evento para POSTECH-INFRA-API]
-    dispatch --> deploy[Deploy AWS e health check]
-    deploy --> gitops[Atualização da tag GitOps]
-    gitops -. opcional .-> argo[Argo CD]
+    manual[Run workflow manual] --> build[Build e publicação da imagem]
+    testes --> manual
+    checks --> manual
+    build --> deploy[Deploy AWS e health check]
+    deploy -. opcional .-> argo[Argo CD]
 ```
 
 A pipeline da API (`.github/workflows/ci-multistage.yml`) executa testes, SonarCloud, checks Django e
-auditoria de dependências. Após sucesso em um push para `main`, publica a imagem no GHCR e dispara o
-workflow `Terraform AWS (EKS and API)` em `POSTECH-INFRA-API`. A infraestrutura atualiza a tag GitOps,
-aplica o overlay AWS e valida a saúde da API. Configure o secret `INFRA_REPO_TOKEN` neste repositório
-com acesso `Contents: read and write` ao repositório de infraestrutura; os secrets AWS ficam somente
-em `POSTECH-INFRA-API`.
+auditoria de dependências. Os pushes em `main` executam testes e verificações, mas não publicam nem
+implantam a aplicação. Abra **Actions → CI/CD Pipeline → Run workflow** e escolha `publish` ou
+`publish-and-deploy`. A opção `publish-and-deploy` faz o build da imagem e a pipeline deste repositório
+lê os manifestos do repositório de infraestrutura, cria ou atualiza o Secret Kubernetes, aplica o overlay AWS
+e valida a saúde da API. Configure o secret `INFRA_REPO_TOKEN` neste repositório com acesso `Contents: read`
+ao repositório de infraestrutura. Os secrets AWS são usados pelas pipelines da infraestrutura e da API.
 
 ## Índice
 
@@ -607,7 +607,8 @@ validação de CPF/CNPJ e placa, permissão por papel, isolamento do cliente log
 por veículo, exclusão protegida e relatório de tempo médio.
 
 O CI (`.github/workflows/ci-multistage.yml`) roda a suíte com coverage a cada push em `main` e publica o
-resultado no SonarCloud.
+resultado no SonarCloud. A publicação da imagem no GHCR e o deploy no EKS são manuais e podem ser
+executados em **Actions → CI/CD Pipeline → Run workflow** com a opção `publish` ou `publish-and-deploy`.
 
 ## Deploy local com Terraform, Kind e Argo CD
 
@@ -678,8 +679,8 @@ Remove-Item Env:KUBECONFIG
 O ambiente não produtivo de EKS e RDS, os secrets AWS exigidos, os custos e os comandos de operação
 estão no [README do POSTECH-INFRA-API](https://github.com/Bondezan/POSTECH-INFRA-API) e em
 [`infra/README.md`](https://github.com/Bondezan/POSTECH-INFRA-API/blob/main/infra/README.md). A validação
-Terraform acontece no repositório de infraestrutura; o deploy AWS automático é iniciado após a publicação
-de uma imagem pela CI da API.
+Terraform acontece no repositório de infraestrutura; o deploy AWS é iniciado manualmente pelo mesmo
+pipeline da aplicação após a publicação da imagem no GHCR.
 
 ## Estrutura
 

@@ -4,6 +4,15 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      operation:
+        description: "Choose whether to publish only or publish and deploy"
+        required: true
+        type: choice
+        options:
+          - publish
+          - publish-and-deploy
+        default: publish
 
 permissions:
   contents: read
@@ -95,10 +104,10 @@ jobs:
             --ignore-vuln CVE-2026-114138
 
   build:
-    name: Publish API image and trigger infrastructure deploy
+    name: Publish API image
     runs-on: ubuntu-latest
     needs: [test, sonar, lint, security]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch'
     permissions:
       contents: read
       packages: write
@@ -121,21 +130,207 @@ jobs:
           docker build --tag "$IMAGE_NAME:$IMAGE_TAG" .
           docker push "$IMAGE_NAME:$IMAGE_TAG"
 
-      - name: Trigger deployment in POSTECH-INFRA-API
+  deploy:
+    name: Deploy API to EKS
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'publish-and-deploy'
+    environment: aws-lab
+    steps:
+      - name: Check out application repository
+        uses: actions/checkout@v4
+
+      - name: Check out infrastructure manifests
+        uses: actions/checkout@v4
+        with:
+          repository: Bondezan/POSTECH-INFRA-API
+          ref: main
+          token: ${{ secrets.INFRA_REPO_TOKEN }}
+          path: infra-api
+
+      - name: Configure AWS credentials
+        id: aws_credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.34.0
+
+      - name: Validate deploy configuration
         env:
-          INFRA_REPO_TOKEN: ${{ secrets.INFRA_REPO_TOKEN }}
-          IMAGE_TAG: ${{ github.sha }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          EKS_ADMIN_CIDR_JSON: ${{ secrets.EKS_ADMIN_CIDR_JSON }}
+          POSTECH_DEMO_PASSWORD: ${{ secrets.POSTECH_DEMO_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -z "$INFRA_REPO_TOKEN" ]; then
-            echo "::error::Configure the INFRA_REPO_TOKEN secret with contents:write access to Bondezan/POSTECH-INFRA-API."
+          test -n "$AWS_ACCOUNT_ID"
+          test -n "$AWS_REGION"
+          test -n "$EKS_ADMIN_CIDR_JSON"
+          test -n "$POSTECH_DEMO_PASSWORD"
+          if [ "${#POSTECH_DEMO_PASSWORD}" -lt 24 ]; then
+            echo "::error::POSTECH_DEMO_PASSWORD must contain at least 24 characters."
             exit 1
           fi
-          payload="$(jq -n --arg tag "$IMAGE_TAG" '{event_type:"api-image-published",client_payload:{image_tag:$tag}}')"
-          curl --fail --silent --show-error \
-            --request POST \
-            --url https://api.github.com/repos/Bondezan/POSTECH-INFRA-API/dispatches \
-            --header "Accept: application/vnd.github+json" \
-            --header "Authorization: Bearer $INFRA_REPO_TOKEN" \
-            --header "X-GitHub-Api-Version: 2022-11-28" \
-            --data "$payload"
+          actual_account_id="$(aws sts get-caller-identity --query Account --output text)"
+          if [ "$actual_account_id" != "$AWS_ACCOUNT_ID" ]; then
+            echo "::error::The active AWS credentials do not match AWS_ACCOUNT_ID."
+            exit 1
+          fi
+          echo "AWS_REGION=$AWS_REGION" >> "$GITHUB_ENV"
+          echo "EKS_ADMIN_CIDR_JSON=$EKS_ADMIN_CIDR_JSON" >> "$GITHUB_ENV"
+
+      - name: Temporarily allow runner access
+        env:
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          EKS_ADMIN_CIDR_JSON: ${{ secrets.EKS_ADMIN_CIDR_JSON }}
+        run: bash .github/scripts/eks-runner-api-access.sh allow
+
+      - name: Prepare database and Kubernetes secrets
+        env:
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          POSTECH_DEMO_PASSWORD: ${{ secrets.POSTECH_DEMO_PASSWORD }}
+        run: |
+          set -euo pipefail
+          aws eks update-kubeconfig --region "$AWS_REGION" --name postech-dev
+          kubectl wait --for=condition=Ready nodes --all --timeout=10m
+
+          POSTECH_DB_HOST="$(aws rds describe-db-instances \
+            --region "$AWS_REGION" \
+            --db-instance-identifier postech-dev-postgres \
+            --query 'DBInstances[0].Endpoint.Address' \
+            --output text)"
+          POSTECH_DB_USER="$(aws rds describe-db-instances \
+            --region "$AWS_REGION" \
+            --db-instance-identifier postech-dev-postgres \
+            --query 'DBInstances[0].MasterUsername' \
+            --output text)"
+          secret_arn="$(aws rds describe-db-instances \
+            --region "$AWS_REGION" \
+            --db-instance-identifier postech-dev-postgres \
+            --query 'DBInstances[0].MasterUserSecret.SecretArn' \
+            --output text)"
+          if [ -z "$secret_arn" ] || [ "$secret_arn" = "None" ]; then
+            echo "::error::RDS did not return a managed master secret ARN."
+            exit 1
+          fi
+          POSTECH_DB_PASSWORD="$(aws secretsmanager get-secret-value \
+            --secret-id "$secret_arn" \
+            --query SecretString \
+            --output text | jq -r '.password')"
+          existing_secret="$(kubectl get secret postech-secrets -n postech -o json 2>/dev/null || true)"
+          POSTECH_DJANGO_SECRET_KEY="$(jq -r '.data.SECRET_KEY // empty | @base64d' <<< "$existing_secret")"
+          POSTECH_WEBHOOK_TOKEN="$(jq -r '.data.WEBHOOK_TOKEN // empty | @base64d' <<< "$existing_secret")"
+          if [ -z "$POSTECH_DJANGO_SECRET_KEY" ]; then
+            POSTECH_DJANGO_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+          fi
+          if [ -z "$POSTECH_WEBHOOK_TOKEN" ]; then
+            POSTECH_WEBHOOK_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          fi
+          for value in "$POSTECH_DB_PASSWORD" "$POSTECH_DEMO_PASSWORD" "$POSTECH_DJANGO_SECRET_KEY" "$POSTECH_WEBHOOK_TOKEN"; do
+            echo "::add-mask::$value"
+          done
+
+          secret_file="$RUNNER_TEMP/postech-secrets.json"
+          POSTECH_DB_PASSWORD="$POSTECH_DB_PASSWORD" \
+          POSTECH_DJANGO_SECRET_KEY="$POSTECH_DJANGO_SECRET_KEY" \
+          POSTECH_WEBHOOK_TOKEN="$POSTECH_WEBHOOK_TOKEN" \
+          POSTECH_DEMO_PASSWORD="$POSTECH_DEMO_PASSWORD" \
+          python - <<'PY'
+          import base64
+          import json
+          import os
+          from pathlib import Path
+
+          values = {
+              "SECRET_KEY": os.environ["POSTECH_DJANGO_SECRET_KEY"],
+              "DB_PASSWORD": os.environ["POSTECH_DB_PASSWORD"],
+              "WEBHOOK_TOKEN": os.environ["POSTECH_WEBHOOK_TOKEN"],
+              "DEMO_USER_PASSWORD": os.environ["POSTECH_DEMO_PASSWORD"],
+          }
+          secret = {
+              "apiVersion": "v1",
+              "kind": "Secret",
+              "metadata": {"name": "postech-secrets", "namespace": "postech"},
+              "type": "Opaque",
+              "data": {
+                  key: base64.b64encode(value.encode()).decode()
+                  for key, value in values.items()
+              },
+          }
+          Path(os.environ["RUNNER_TEMP"], "postech-secrets.json").write_text(
+              json.dumps(secret),
+              encoding="utf-8",
+          )
+          PY
+          kubectl create namespace postech --dry-run=client -o yaml | kubectl apply -f -
+          kubectl apply -f "$secret_file"
+
+          cd "$GITHUB_WORKSPACE/infra-api"
+          POSTECH_DB_HOST="$POSTECH_DB_HOST" POSTECH_DB_USER="$POSTECH_DB_USER" python - <<'PY'
+          import os
+          from pathlib import Path
+
+          path = Path("k8s/overlays/aws/rds-config-patch.yaml")
+          content = path.read_text(encoding="utf-8")
+          content = content.replace(
+              "REPLACE_WITH_TERRAFORM_DATABASE_ADDRESS",
+              os.environ["POSTECH_DB_HOST"],
+          )
+          content = content.replace(
+              "REPLACE_WITH_TERRAFORM_DATABASE_USERNAME",
+              os.environ["POSTECH_DB_USER"],
+          )
+          path.write_text(content, encoding="utf-8")
+          PY
+
+      - name: Render manifests and deploy image
+        env:
+          API_IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/infra-api"
+          sed -i "s/^    newTag: .*/    newTag: $API_IMAGE_TAG/" k8s/overlays/aws/kustomization.yaml
+          image="ghcr.io/gordgabriel/postech:$API_IMAGE_TAG"
+          if ! docker manifest inspect "$image" >/dev/null 2>&1; then
+            echo "::error::Cannot pull $image anonymously. Publish the GHCR package as public."
+            exit 1
+          fi
+          kubectl apply -k k8s/overlays/aws
+          kubectl rollout restart deployment/postech-api -n postech
+          kubectl rollout status deployment/postech-api -n postech --timeout=10m
+
+      - name: Verify API health
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 60); do
+            hostname="$(kubectl get service postech-api -n postech -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
+            address="$(kubectl get service postech-api -n postech -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"
+            endpoint="${hostname:-$address}"
+            if [ -n "$endpoint" ]; then
+              health_url="http://$endpoint:8000/api/health/"
+              health_status="$(curl --silent --show-error --max-time 5 --write-out '%{http_code}' --output /dev/null "$health_url" || true)"
+              if [ "$health_status" = "200" ]; then
+                echo "API health check passed: $health_url"
+                echo "Swagger: http://$endpoint:8000/api/docs/"
+                exit 0
+              fi
+            fi
+            sleep 5
+          done
+          kubectl describe service postech-api -n postech
+          echo "::error::The API did not become healthy within 10 minutes."
+          exit 1
+
+      - name: Restore restricted EKS API access
+        if: ${{ always() && steps.aws_credentials.conclusion == 'success' }}
+        env:
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          EKS_ADMIN_CIDR_JSON: ${{ secrets.EKS_ADMIN_CIDR_JSON }}
+        run: bash .github/scripts/eks-runner-api-access.sh restore
