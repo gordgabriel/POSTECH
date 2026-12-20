@@ -104,8 +104,10 @@ auditoria de dependências. Os pushes em `main` executam testes e verificações
 implantam a aplicação. Abra **Actions → CI/CD Pipeline → Run workflow** e escolha `publish` ou
 `publish-and-deploy`. A opção `publish-and-deploy` faz o build da imagem e a pipeline deste repositório
 lê os manifestos do repositório de infraestrutura, cria ou atualiza o Secret Kubernetes, aplica o overlay AWS
-e valida a saúde da API. Configure o secret `INFRA_REPO_TOKEN` neste repositório com acesso `Contents: read`
-ao repositório de infraestrutura. Os secrets AWS são usados pelas pipelines da infraestrutura e da API.
+e valida a saúde da API. Se o repositório de infraestrutura for privado, configure o secret
+`INFRA_REPO_TOKEN` neste repositório com acesso `Contents: read` a ele; para repositório público, a
+pipeline usa o `GITHUB_TOKEN` automaticamente. Os secrets AWS são usados pelas pipelines da infraestrutura
+e da API.
 
 ## Índice
 
